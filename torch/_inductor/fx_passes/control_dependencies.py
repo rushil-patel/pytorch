@@ -185,9 +185,11 @@ def preserve_node_ordering(
         replacements[dependent_node] = ordered_node
 
 
-def _create_subgraph_for_node(graph: fx.Graph, node: fx.Node) -> fx.GraphModule:
+def _create_subgraph_for_node(
+    graph: fx.Graph, node: fx.Node, additional_deps=None
+) -> fx.GraphModule:
     """
-    Create a subgraph that exactly recreates a node's operation.
+    Create a subgraph that exactly recreates a node's operation optionally passing through additional dependencies.
 
     The subgraph takes only the fx.Node arguments and recreates the operation
     with the exact target, args structure, and kwargs.
@@ -195,6 +197,7 @@ def _create_subgraph_for_node(graph: fx.Graph, node: fx.Node) -> fx.GraphModule:
     Args:
         graph: The parent graph
         node: The node to wrap in a subgraph
+        additional_deps: Additional dependencies to pass through the subgraph
 
     Returns:
         A GraphModule containing the subgraph
@@ -222,6 +225,13 @@ def _create_subgraph_for_node(graph: fx.Graph, node: fx.Node) -> fx.GraphModule:
             return node_to_placeholder[item]
         return item
 
+    additional_deps_placeholders = []
+    for idx, dep in enumerate(additional_deps or []):
+        placeholder = subgraph.placeholder(f"dep_{idx}")
+        if "val" in dep.meta:
+            placeholder.meta.update(dep.meta)
+        additional_deps_placeholders.append(placeholder)
+
     new_flat = [replace_nodes(item) for item in flat_args_kwargs]
     new_args, new_kwargs = pytree.tree_unflatten(new_flat, spec)
 
@@ -236,8 +246,18 @@ def _create_subgraph_for_node(graph: fx.Graph, node: fx.Node) -> fx.GraphModule:
     # Copy metadata from the original node
     result.meta.update(node.meta)
 
-    out = subgraph.output(result)
-    if "val" in result.meta:
-        out.meta["val"] = result.meta["val"]
+    if additional_deps_placeholders:
+        outputs = tuple([result] + additional_deps_placeholders)
+        out = subgraph.output(outputs)
+        vals = []
+        for output in outputs:
+            if "val" in output.meta:
+                vals.append(output.meta["val"])
+
+        out.meta["val"] = tuple(vals)
+    else:
+        out = subgraph.output(result)
+        if "val" in result.meta:
+            out.meta["val"] = result.meta["val"]
 
     return fx.GraphModule(owning_module, subgraph)
