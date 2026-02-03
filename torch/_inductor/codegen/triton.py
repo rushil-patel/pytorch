@@ -3822,12 +3822,22 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 else value
             )
 
-        original_dtypes = [val.dtype for val in pytree.tree_leaves(value)]
-        value = pytree.tree_map(maybe_upcast, value)
-        if any(x in [torch.float16, torch.bfloat16] for x in original_dtypes):
+        do_upcast = pytree.tree_any(
+            lambda v: v.dtype in (torch.float16, torch.bfloat16), value
+        )
+        if do_upcast:
             # Only promote FB16/BF16; do not promote other integer/boolean dtypes
-            src_dtype = torch.promote_types(src_dtype, torch.float32)
-            dtype = torch.promote_types(dtype, torch.float32)
+            pytree.tree_map_(maybe_upcast, value)
+            src_dtype = (
+                torch.promote_types(src_dtype, torch.float32)
+                if src_dtype.is_floating_point
+                else src_dtype
+            )
+            dtype = (
+                torch.promote_types(dtype, torch.float32)
+                if dtype.is_floating_point
+                else dtype
+            )
 
         assert self.inside_reduction
         masks = OrderedSet(f"{tree.prefix}mask" for tree in self.range_trees)
@@ -4263,27 +4273,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             assert all(isinstance(x, TritonCSEVariable) for x in result_var)
             self.outside_loop_vars.update(result_var)
 
-            # Match output dtype with input dtype
-            if reduction_type in ("welford_reduce", "online_softmax_reduce"):
-                assert len(original_dtypes) == 1
-                original_dtypes = len(result_var) * original_dtypes
-
-            assert len(result_var) == len(original_dtypes)
-            for var, orig_dtype in zip(result_var, original_dtypes):
-                assert orig_dtype is not None
-                if var.dtype != orig_dtype:
+            # Match output dtype with expected dtype
+            for result in result_var:
+                if result.dtype != dtype:
                     self.post_loop_combine.writeline(
-                        f"{var} = {var}.to({triton_compute_type(orig_dtype)})"
+                        f"{result} = {result}.to({triton_compute_type(dtype)})"
                     )
         else:
             assert isinstance(result_var, TritonCSEVariable)
             self.outside_loop_vars.add(result_var)
 
             # Match output dtype with input dtype
-            if result_var.dtype != original_dtypes[0]:
-                assert original_dtypes[0] is not None
+            if result_var.dtype != dtype:
                 self.post_loop_combine.writeline(
-                    f"{result_var} = {result_var}.to({triton_compute_type(original_dtypes[0])})"
+                    f"{result_var} = {result_var}.to({triton_compute_type(dtype)})"
                 )
 
         return result_var
@@ -4743,7 +4746,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         descending: bool,
     ) -> tuple[CSEVariable, ...]:
         assert self.inside_reduction
-        assert not self.cooperative_reduction, "TODO"
         masks = OrderedSet(f"{tree.prefix}mask" for tree in self.range_trees)
         self.filter_masks(masks)
         masks = sorted(masks)
